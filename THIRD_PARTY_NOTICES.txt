@@ -1,0 +1,40 @@
+======================================================================
+  THIRD-PARTY SOFTWARE NOTICES AND LICENSES
+  KanoAyu OneDrive Client v1.0.0
+======================================================================
+
+本ソフトウェアは以下の再配布可能なオープンソースコンポーネントを利用しています。
+市販ソフトのリバースエンジニアリングコードや再配布禁止ライブラリは一切含みません。
+
+1. YY-Thunks (v1.2.3) — Chuyu-Team
+   URL: https://github.com/Chuyu-Team/YY-Thunks
+   License: MIT License
+   用途: Windows XP / ReactOS / LiberNT 向け Win32 API 下位互換サンク層
+
+2. windows-sys (v0.59) — Microsoft Corporation
+   URL: https://github.com/microsoft/windows-rs
+   License: MIT OR Apache-2.0
+   用途: 純粋 Win32 API FFI バインディング
+
+3. ureq (v2.12) — Martin Algesten and contributors
+   URL: https://github.com/algesten/ureq
+   License: MIT OR Apache-2.0
+   用途: 軽量同期 HTTP/HTTPS クライアント
+
+4. rustls / webpki-roots / ring
+   URL: https://github.com/rustls/rustls
+   License: Apache-2.0 / ISC / MIT / MPL-2.0 (webpki-roots)
+   用途: OS非依存 純Rust TLS 1.2/1.3 通信および Mozilla Root CA バンドル
+
+5. serde / serde_json (v1.0)
+   URL: https://github.com/serde-rs/serde
+   License: MIT OR Apache-2.0
+   用途: 設定・状態・Microsoft Graph JSON シリアライズ/デシリアライズ
+
+6. sha2 (v0.10) / base64 (v0.22) / getrandom (v0.2) / urlencoding (v2.1)
+   License: MIT OR Apache-2.0
+   用途: OAuth 2.0 PKCE (S256) / QuickXorHash Base64 / 暗号論的乱数 / URLエンコード
+
+7. embed-resource (v2.5) — Build-time only
+   License: MIT
+   用途: Win32 アイコン・バージョン情報・SxSマニフェストリソース埋め込み

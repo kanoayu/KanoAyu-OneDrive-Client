@@ -1,0 +1,14 @@
+/target/
+/dist/
+/vendor/yy-thunks/*
+!/vendor/yy-thunks/LICENSE
+!/vendor/yy-thunks/objs/
+/vendor/yy-thunks/objs/*
+!/vendor/yy-thunks/objs/x64/
+/vendor/yy-thunks/objs/x64/*
+!/vendor/yy-thunks/objs/x64/YY_Thunks_for_WinXP.obj
+!/vendor/yy-thunks/objs/x86/
+/vendor/yy-thunks/objs/x86/*
+!/vendor/yy-thunks/objs/x86/YY_Thunks_for_WinXP.obj
+*.tmp
+*.log

@@ -1,0 +1,39 @@
+#include <winver.h>
+
+1 24 "app.manifest"
+
+101 ICON "icons/app_main.ico"
+102 ICON "icons/tray_synced.ico"
+103 ICON "icons/tray_syncing.ico"
+104 ICON "icons/tray_warn.ico"
+105 ICON "icons/tray_paused.ico"
+106 ICON "icons/odstub_file.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041104b0"
+        BEGIN
+            VALUE "CompanyName", "KanoAyu Tools"
+            VALUE "FileDescription", "KanoAyu OneDrive Client (LiberNT/ReactOS)"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "KanoAyuOneDrive"
+            VALUE "LegalCopyright", "MIT License - KanoAyu"
+            VALUE "OriginalFilename", "KanoAyuOneDrive.exe"
+            VALUE "ProductName", "KanoAyu OneDrive Client"
+            VALUE "ProductVersion", "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0411, 1200
+    END
+END
