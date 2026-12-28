@@ -1,6 +1,6 @@
 ; KanoAyu OneDrive Client - Dual Architecture Inno Setup Script (x64 / x86)
 #define MyAppName "KanoAyu OneDrive Client"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "KanoAyu Tools"
 #define MyAppExeName "KanoAyuOneDrive.exe"
 

@@ -10,8 +10,8 @@
 106 ICON "icons/odstub_file.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION 1,1,0,0
+ PRODUCTVERSION 1,1,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -24,12 +24,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "KanoAyu Tools"
             VALUE "FileDescription", "KanoAyu OneDrive Client (LiberNT/ReactOS)"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "1.1.0.0"
             VALUE "InternalName", "KanoAyuOneDrive"
             VALUE "LegalCopyright", "MIT License - KanoAyu"
             VALUE "OriginalFilename", "KanoAyuOneDrive.exe"
             VALUE "ProductName", "KanoAyu OneDrive Client"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", "1.1.0.0"
         END
     END
     BLOCK "VarFileInfo"

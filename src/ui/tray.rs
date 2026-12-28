@@ -14,11 +14,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
+use crate::config::sync_log_path;
 use crate::types::EngineStatus;
 use crate::ui::{
     confirm_dlg, global_engine, load_res_icon, module_handle, settings_dlg, shell_open_target,
-    status_wnd, to_wide, IDI_TRAY_PAUSED, IDI_TRAY_SYNCED, IDI_TRAY_SYNCING, IDI_TRAY_WARN,
-    WM_APP_NEEDS_CONFIRM, WM_APP_SHOW_STATUS, WM_APP_STATE_UPDATED, WM_APP_TRAY,
+    status_wnd, to_wide, wizard_dlg, IDI_TRAY_PAUSED, IDI_TRAY_SYNCED, IDI_TRAY_SYNCING,
+    IDI_TRAY_WARN, WM_APP_NEEDS_CONFIRM, WM_APP_SHOW_STATUS, WM_APP_STATE_UPDATED, WM_APP_TRAY,
 };
 
 pub const TRAY_WND_CLASS: &str = "KanoAyuOneDriveHiddenWnd";
@@ -26,11 +27,15 @@ pub const TRAY_WND_CLASS: &str = "KanoAyuOneDriveHiddenWnd";
 const TRAY_ICON_UID: u32 = 1;
 const IDM_OPEN_STATUS: usize = 1001;
 const IDM_OPEN_FOLDER: usize = 1002;
-const IDM_SYNC_NOW: usize = 1003;
-const IDM_OPEN_CONFIRM: usize = 1004;
-const IDM_TOGGLE_PAUSE: usize = 1005;
-const IDM_SETTINGS: usize = 1006;
-const IDM_EXIT: usize = 1007;
+const IDM_OPEN_ONLINE: usize = 1003;
+const IDM_SYNC_NOW: usize = 1004;
+const IDM_FORCE_RESYNC: usize = 1005;
+const IDM_OPEN_CONFIRM: usize = 1006;
+const IDM_TOGGLE_PAUSE: usize = 1007;
+const IDM_SIGNIN_WIZARD: usize = 1008;
+const IDM_SETTINGS: usize = 1009;
+const IDM_OPEN_LOG: usize = 1010;
+const IDM_EXIT: usize = 1011;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -97,6 +102,23 @@ pub fn run_message_loop() {
     }
 }
 
+pub fn request_app_exit() {
+    let cls = to_wide(TRAY_WND_CLASS);
+    unsafe {
+        let hwnd = windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(cls.as_ptr(), ptr::null());
+        if !hwnd.is_null() {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                WM_COMMAND,
+                IDM_EXIT,
+                0,
+            );
+        } else {
+            PostQuitMessage(0);
+        }
+    }
+}
+
 fn add_tray_icon(hwnd: HWND) {
     let mut nid = build_tray_nid(hwnd);
     unsafe {
@@ -144,7 +166,7 @@ fn build_tray_nid(hwnd: HWND) -> NOTIFYICONDATAW {
     let (status, tip_text) = match global_engine() {
         Some(eng) => {
             let g = eng.state.lock().unwrap();
-            (g.status, format!("KanoAyu OneDrive - {}", g.status_text))
+            (g.status, format!("OneDrive - {}", g.status_text))
         }
         None => (EngineStatus::Offline, "KanoAyu OneDrive Client".to_string()),
     };
@@ -181,12 +203,12 @@ fn copy_utf16_into(dst: &mut [u16], src: &str) {
 }
 
 fn show_tray_context_menu(hwnd: HWND) {
-    let (pending_cnt, is_paused) = match global_engine() {
+    let (pending_cnt, is_paused, is_signed_in) = match global_engine() {
         Some(eng) => {
             let g = eng.state.lock().unwrap();
-            (g.pending_approvals.len(), g.is_paused)
+            (g.pending_approvals.len(), g.is_paused, g.is_signed_in)
         }
-        None => (0, false),
+        None => (0, false, false),
     };
 
     let hmenu = unsafe { CreatePopupMenu() };
@@ -194,28 +216,36 @@ fn show_tray_context_menu(hwnd: HWND) {
         return;
     }
 
-    append_menu_item(hmenu, IDM_OPEN_STATUS, "状態とファイルオンデマンド管理...");
-    append_menu_item(hmenu, IDM_OPEN_FOLDER, "OneDrive フォルダーを開く");
+    append_menu_item(hmenu, IDM_OPEN_STATUS, "OneDrive フライアウトを表示");
+    append_menu_item(hmenu, IDM_OPEN_FOLDER, "フォルダーを開く");
+    append_menu_item(hmenu, IDM_OPEN_ONLINE, "オンラインで表示");
+    unsafe {
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+    }
+
+    if !is_signed_in {
+        append_menu_item(hmenu, IDM_SIGNIN_WIZARD, "OneDrive にサインイン...");
+    }
+
     append_menu_item(hmenu, IDM_SYNC_NOW, "今すぐ同期");
-    unsafe {
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-    }
-
-    let confirm_label = format!("確認待ちファイルを確認 ({} 件)...", pending_cnt);
-    append_menu_item(hmenu, IDM_OPEN_CONFIRM, &confirm_label);
-
-    let pause_label = if is_paused {
-        "同期を再開する"
-    } else {
-        "同期を一時停止する"
-    };
-    append_menu_item(hmenu, IDM_TOGGLE_PAUSE, pause_label);
-    append_menu_item(hmenu, IDM_SETTINGS, "アカウントと設定...");
+    append_menu_item(hmenu, IDM_FORCE_RESYNC, "すべて再同期 (キャッシュ再構築)");
+    append_menu_item(
+        hmenu,
+        IDM_OPEN_CONFIRM,
+        &format!("確認待ちファイルを確認 ({} 件)...", pending_cnt),
+    );
+    append_menu_item(
+        hmenu,
+        IDM_TOGGLE_PAUSE,
+        if is_paused { "同期を再開" } else { "同期を一時停止" },
+    );
 
     unsafe {
         AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
     }
-    append_menu_item(hmenu, IDM_EXIT, "終了");
+    append_menu_item(hmenu, IDM_SETTINGS, "設定...");
+    append_menu_item(hmenu, IDM_OPEN_LOG, "同期ログを開く");
+    append_menu_item(hmenu, IDM_EXIT, "OneDrive の終了");
 
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
@@ -234,7 +264,11 @@ fn show_tray_context_menu(hwnd: HWND) {
     }
 }
 
-fn append_menu_item(hmenu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU, id: usize, text: &str) {
+fn append_menu_item(
+    hmenu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
+    id: usize,
+    text: &str,
+) {
     let w = to_wide(text);
     unsafe {
         AppendMenuW(hmenu, MF_STRING, id, w.as_ptr());
@@ -319,12 +353,19 @@ fn handle_tray_command(hwnd: HWND, id: usize) {
                 shell_open_target(&dir);
             }
         }
+        IDM_OPEN_ONLINE => shell_open_target("https://onedrive.live.com"),
         IDM_SYNC_NOW => {
             if let Some(eng) = global_engine() {
                 eng.trigger_sync();
             }
         }
+        IDM_FORCE_RESYNC => {
+            if let Some(eng) = global_engine() {
+                eng.force_resync();
+            }
+        }
         IDM_OPEN_CONFIRM => confirm_dlg::show_confirm_window(),
+        IDM_SIGNIN_WIZARD => wizard_dlg::show_setup_wizard(),
         IDM_TOGGLE_PAUSE => {
             if let Some(eng) = global_engine() {
                 {
@@ -347,6 +388,15 @@ fn handle_tray_command(hwnd: HWND, id: usize) {
             }
         }
         IDM_SETTINGS => settings_dlg::show_settings_window(),
+        IDM_OPEN_LOG => {
+            if let Some(eng) = global_engine() {
+                let log = sync_log_path(&eng.state.lock().unwrap().data_dir);
+                if !log.exists() {
+                    let _ = std::fs::write(&log, "KanoAyu OneDrive Client sync log\r\n");
+                }
+                shell_open_target(&log.to_string_lossy());
+            }
+        }
         IDM_EXIT => {
             remove_tray_icon(hwnd);
             if let Some(eng) = global_engine() {

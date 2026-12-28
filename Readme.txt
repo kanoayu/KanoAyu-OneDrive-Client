@@ -1,20 +1,21 @@
 ======================================================================
-  KanoAyu OneDrive Client v1.0.0
+  KanoAyu OneDrive Client v1.1.0
   LiberNT / ReactOS / Windows 対応 超軽量 Rust 製 OneDrive クライアント
 ======================================================================
 
 ■ 概要
 本家 OneDrive クライアントが動作しない LiberNT (LibreNT) や ReactOS 環境でも
-ネイティブに動作するよう、Rust 言語と純粋 Win32 API で一から開発した超軽量
+ネイティブに動作するよう、Rust 言語と純粋 Win32 API で開発した超軽量
 OneDrive クライアントです。
 
-・タスクトレイ常駐（アイコンで同期・警告・一時停止をひと目で確認）
-・カーネルドライバ不要の「ファイルオンデマンド」対応（.odstub 方式）
-・desktop.ini / Thumbs.db / システム属性ファイルの自動アップロード除外
-・OneDrive で問題になりやすいファイル（.pst/.sqlite/.vhdx/.lnk/禁止文字/大容量等）
-  を自動保留し、アップロード前に確認メッセージを表示
-・モダンブラウザ不要の「デバイスコード認証」対応（スマホや別PCからログイン可能）
-・VC++ ランタイムや Win10/11 専用 DLL 不要（Static CRT + YY-Thunks 適用）
+【v1.1.0 の主なアップデート】
+・一般ユーザーが Entra ID を作らなくてもすぐサインインできる「既定パブリック認証」
+  および開発者向け配布同梱ファイル「client_id.txt」に対応！
+・本家 Windows 10/11 OneDrive 準拠の UI へ刷新
+  （右下タスクバーフライアウト、歯車メニュー、セットアップウィザード、左サイドバー設定画面）
+・Microsoft Graph `/delta` の親子ID木構造復元＆日本語パス URL デコード対応、
+  302 リダイレクトダウンロード修正、リモート親フォルダー自動作成、
+  設定変更時のディスク整合性チェック＆「すべて再同期」・`sync.log` 診断ログ追加
 
 
 ■ インストール方法
@@ -28,37 +29,30 @@ OneDrive クライアントです。
    起動してください。
 
 
-■ 初回セットアップ（Microsoft Entra ID 無料 Client ID 登録とサインイン）
-本アプリは Microsoft Graph API を直接利用するため、初回のみご自身の
-Microsoft Entra ID アプリ（無料）の Client ID を設定画面から入力します。
+■ サインイン方法（一般ユーザーは Entra ID 作成不要！）
+【方法A：そのままサインイン（Entra ID 不要・既定）】
+1. アプリを起動すると「OneDrive を設定」ウィザードが開きます。
+2. 「Microsoft アカウントでサインイン (Entra ID 不要)」をクリックします。
+3. ブラウザでサインインして許可を押すと白い画面（nativeclient?code=...）へ遷移します。
+4. アドレスバーの URL をコピー（Ctrl+C）するだけでアプリが自動検知してサインイン完了！
 
-【手順】
-1. 別PCやスマートフォンから Azure ポータルを開きます：
-   https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade
-2. 「新規登録」をクリックし、以下を設定して登録します：
-   ・名前：KanoAyu OneDrive Client（任意）
-   ・サポートされるアカウントの種類：
-     「任意の組織ディレクトリ内のアカウントと個人の Microsoft アカウント」
-   ・リダイレクト URI（モバイルおよびデスクトップ アプリケーション）：
-     - http://localhost
-     - https://login.microsoftonline.com/common/oauth2/nativeclient
-3. 登録後、左メニュー「認証」→「詳細設定」にある
-   「パブリック クライアント フローを許可する」を「はい」にして保存します。
-4. 「概要」に表示される「アプリケーション (クライアント) ID」をコピーし、
-   KanoAyu OneDrive Client の「アカウントと設定」画面の Client ID 欄へ貼り付けます。
-5. 「デバイスコード認証 (推奨)」を押すとコードが表示されるので、スマホや別PCから
-   https://microsoft.com/devicelogin を開いてコードを入力すればサインイン完了です！
-   ※ LiberNT 上に Chrome 等のモダンブラウザがある場合は「ブラウザ認証 (PKCE)」も
-      利用できます。
+【方法B：配布用 client_id.txt を同梱する場合（開発者向け・無料）】
+※ 一般ユーザーに Entra ID を作らせる必要はありません。
+   開発者が自分の無料 Microsoft アカウントで https://entra.microsoft.com の
+   「アプリの登録」（Azure 有料契約・無料試用版・クレカ登録すべて不要で永久無料）
+   から 1 つだけ発行したパブリック Client ID を、アプリ設定画面の「詳細設定」→
+   「配布用 client_id.txt に書き出し」して KanoAyuOneDrive.exe と同じフォルダーに
+   置いて配布すれば、全ユーザーが Entra ID 登録不要で自動ブラウザ認証(PKCE)や
+   デバイスコード認証（スマホ・別PC認証）を利用できます！
 
 
 ■ ファイルオンデマンド（.odstub）の使い方
 ・ファイルオンデマンドモード（既定）では、クラウド上のファイルはローカルフォルダー内に
-  「<元のファイル名>.odstub」として表示されます（容量ほぼゼロ）。
+  「<元のファイル名>.odstub」として表示されます（ディスク消費ほぼゼロ）。
 ・ダブルクリックすると自動でダウンロードされ、元のアプリで開かれます。
-・右クリックメニュー（またはトレイの「ファイルオンデマンド管理」タブ）から：
-  - 「このデバイス上に常に保持する」：実体をダウンロードしてローカル維持
-  - 「空き領域を増やす」：クラウドと一致確認のうえ実体を削除し .odstub へ戻す
+・右クリックメニュー（またはフライアウトの「ファイル オンデマンド」タブ）から：
+  - 「常に保持」：実体をダウンロードしてローカル維持
+  - 「空き領域を増やす」：クラウドと QuickXorHash 一致を確認のうえ .odstub へ戻す
     （未同期の変更がある場合はデータ保護のため自動で中止します）
 
 
@@ -71,9 +65,9 @@ Microsoft Entra ID アプリ（無料）の Client ID を設定画面から入�
   .git / node_modules / OneDrive禁止文字・予約名 / 隠しファイル / 大容量ファイル
 
 
-■ 設定ファイルおよびレジストリ・アンインストールについて
-・設定ファイル保存先：%APPDATA%\KanoAyuOneDrive\
-  (config.json / sync_state.json / auth.dat)
+■ 設定ファイル・診断ログ・アンインストール
+・設定・状態・ログ保存先：%APPDATA%\KanoAyuOneDrive\
+  (config.json / sync_state.json / auth.dat / sync.log)
 ・レジストリ登録先：HKCU 配下のみ（詳細は docs\仕様書.md を参照）
 ・アンインストールおよび設定リセットを行う場合は、同梱の
   「uninstall_and_reset.bat」を実行してください。

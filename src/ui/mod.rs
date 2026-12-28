@@ -3,19 +3,22 @@ pub mod progress_dlg;
 pub mod settings_dlg;
 pub mod status_wnd;
 pub mod tray;
+pub mod wizard_dlg;
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use windows_sys::Win32::Foundation::{GetLastError, HINSTANCE, HWND, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HINSTANCE, HWND, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, GetStockObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_GUI_FONT, DEFAULT_PITCH, FF_DONTCARE, FW_BOLD, FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS,
+    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, FillRect, GetStockObject,
+    LineTo, MoveToEx, SelectObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_GUI_FONT, DEFAULT_PITCH, FF_DONTCARE, FW_BOLD, FW_NORMAL, HBRUSH, HDC, HFONT,
+    OUT_DEFAULT_PRECIS, PS_SOLID,
 };
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -48,6 +51,15 @@ pub const WM_APP_AUTH_RESULT: u32 = WM_APP + 5;
 pub const WM_APP_DEVICE_PROMPT: u32 = WM_APP + 6;
 
 const CF_UNICODETEXT: u32 = 13;
+
+pub const COLOR_ONEDRIVE_BLUE: u32 = 0x00D47800; // RGB(0, 120, 212)
+pub const COLOR_ONEDRIVE_DARK: u32 = 0x00A8520F; // RGB(15, 82, 168)
+pub const COLOR_SURFACE_WHITE: u32 = 0x00FFFFFF;
+pub const COLOR_SIDEBAR_BG: u32 = 0x00F5F2F0; // RGB(240, 242, 245)
+pub const COLOR_FOOTER_BG: u32 = 0x00F5F5F5;
+pub const COLOR_BORDER_GRAY: u32 = 0x00E0E0E0;
+pub const COLOR_WARN_BG: u32 = 0x00CE_F4FF; // RGB(255, 244, 206)
+pub const COLOR_ERR_BG: u32 = 0x00E9_E7FD; // RGB(253, 231, 233)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartVisibility {
@@ -110,7 +122,7 @@ pub fn create_ui_font(height: i32, weight: FontWeightKind) -> HFONT {
         FontWeightKind::Bold => FW_BOLD as i32,
     };
 
-    for face in ["Meiryo UI", "MS UI Gothic"] {
+    for face in ["Meiryo UI", "Segoe UI", "MS UI Gothic"] {
         let face_w = to_wide(face);
         let font = unsafe {
             CreateFontW(
@@ -179,6 +191,71 @@ pub fn get_window_text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..copied as usize])
 }
 
+pub fn fill_solid_rect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, colorref: u32) {
+    let rc = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    unsafe {
+        let brush = CreateSolidBrush(colorref);
+        FillRect(hdc, &rc, brush);
+        DeleteObject(brush as _);
+    }
+}
+
+pub fn draw_line(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, colorref: u32) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID as i32, 1, colorref);
+        let old = SelectObject(hdc, pen as _);
+        MoveToEx(hdc, x1, y1, ptr::null_mut());
+        LineTo(hdc, x2, y2);
+        SelectObject(hdc, old);
+        DeleteObject(pen as _);
+    }
+}
+
+pub fn draw_onedrive_cloud(hdc: HDC, x: i32, y: i32, scale_pct: i32) {
+    let s = |v: i32| (v * scale_pct) / 100;
+    unsafe {
+        let pen_dark = CreatePen(PS_SOLID as i32, 1, COLOR_ONEDRIVE_DARK);
+        let br_dark = CreateSolidBrush(COLOR_ONEDRIVE_DARK);
+        let old_p = SelectObject(hdc, pen_dark as _);
+        let old_b = SelectObject(hdc, br_dark as _);
+        Ellipse(hdc, x + s(6), y + s(4), x + s(28), y + s(24));
+        Ellipse(hdc, x + s(18), y + s(8), x + s(36), y + s(25));
+
+        let pen_main = CreatePen(PS_SOLID as i32, 1, COLOR_ONEDRIVE_BLUE);
+        let br_main = CreateSolidBrush(COLOR_ONEDRIVE_BLUE);
+        SelectObject(hdc, pen_main as _);
+        SelectObject(hdc, br_main as _);
+        Ellipse(hdc, x + s(2), y + s(11), x + s(20), y + s(28));
+        Ellipse(hdc, x + s(12), y + s(9), x + s(32), y + s(28));
+        Ellipse(hdc, x + s(24), y + s(14), x + s(40), y + s(28));
+        let base = RECT {
+            left: x + s(10),
+            top: y + s(18),
+            right: x + s(33),
+            bottom: y + s(28),
+        };
+        FillRect(hdc, &base, br_main);
+
+        SelectObject(hdc, old_p);
+        SelectObject(hdc, old_b);
+        DeleteObject(pen_dark as _);
+        DeleteObject(br_dark as _);
+        DeleteObject(pen_main as _);
+        DeleteObject(br_main as _);
+    }
+}
+
+pub fn white_brush() -> HBRUSH {
+    static BRUSH: OnceLock<usize> = OnceLock::new();
+    let val = *BRUSH.get_or_init(|| unsafe { CreateSolidBrush(COLOR_SURFACE_WHITE) as usize });
+    val as HBRUSH
+}
+
 pub fn show_info_box(parent: HWND, title: &str, msg: &str) {
     let t = to_wide(title);
     let m = to_wide(msg);
@@ -233,6 +310,36 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) {
         }
 
         CloseClipboard();
+    }
+}
+
+pub fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return None;
+        }
+
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let result = if !handle.is_null() {
+            let ptr_u16 = GlobalLock(handle) as *const u16;
+            if !ptr_u16.is_null() {
+                let mut len = 0usize;
+                while len < 4096 && *ptr_u16.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr_u16, len);
+                let text = String::from_utf16_lossy(slice);
+                GlobalUnlock(handle);
+                Some(text)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        CloseClipboard();
+        result
     }
 }
 
@@ -293,7 +400,12 @@ pub fn run_tray_app(engine: Arc<SharedEngine>, visibility: StartVisibility) {
     });
 
     if visibility == StartVisibility::ShowStatus {
-        status_wnd::show_status_window();
+        let signed_in = engine.state.lock().unwrap().is_signed_in;
+        if signed_in {
+            status_wnd::show_status_window();
+        } else {
+            wizard_dlg::show_setup_wizard();
+        }
     }
 
     tray::run_message_loop();

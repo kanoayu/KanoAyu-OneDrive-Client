@@ -17,9 +17,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::auth::{ensure_fresh_token, load_tokens};
-use crate::config::{atomic_write_bytes, normalize_rel_path, save_config, AppConfig};
+use crate::config::{
+    append_sync_log, atomic_write_bytes, normalize_rel_path, resolve_client_id, save_config,
+    AppConfig,
+};
 use crate::filter::evaluate_path;
-use crate::graph::{self, RemoteDeltaItem};
+use crate::graph::{self, GraphError, GraphNodeRecord, RemoteDeltaItem};
 use crate::hash::hash_file_quick_xor;
 use crate::ondemand::{
     dehydrate_local_file, is_stub_path, read_stub, strip_stub_suffix, to_stub_path, write_stub,
@@ -27,13 +30,19 @@ use crate::ondemand::{
 };
 use crate::security::safe_join_sync_path;
 use crate::types::{
-    ActivityEntry, ApprovalAction, DriveQuota, EngineStatus, FilterDecision, PinState,
-    SyncItemState, SyncMode, PendingApprovalItem,
+    ActivityEntry, ApprovalAction, DriveQuota, EngineStatus, FilterDecision, PendingApprovalItem,
+    PinState, SyncItemState, SyncMode,
 };
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct SyncStateStore {
+    #[serde(default)]
     pub delta_link: Option<String>,
+    #[serde(default)]
+    pub root_id: String,
+    #[serde(default)]
+    pub nodes: BTreeMap<String, GraphNodeRecord>,
+    #[serde(default)]
     pub items: BTreeMap<String, SyncItemState>,
 }
 
@@ -43,6 +52,7 @@ pub struct RuntimeState {
     pub store: SyncStateStore,
     pub status: EngineStatus,
     pub status_text: String,
+    pub last_error: Option<String>,
     pub quota: DriveQuota,
     pub is_signed_in: bool,
     pub is_paused: bool,
@@ -68,9 +78,9 @@ impl SharedEngine {
             EngineStatus::Offline
         };
         let initial_text = if is_signed_in {
-            "最新の状態です".to_string()
+            "OneDrive は最新の状態です".to_string()
         } else {
-            "未サインイン（ローカル監視・問題ファイル保護のみ稼働中）".to_string()
+            "サインインしていません（ローカル保護モード稼働中）".to_string()
         };
 
         let rt = RuntimeState {
@@ -79,6 +89,7 @@ impl SharedEngine {
             store,
             status: initial_status,
             status_text: initial_text,
+            last_error: None,
             quota: DriveQuota::default(),
             is_signed_in,
             is_paused: false,
@@ -99,6 +110,30 @@ impl SharedEngine {
         self.wake.notify_all();
     }
 
+    pub fn force_resync(&self) {
+        {
+            let mut g = self.state.lock().unwrap();
+            g.store.delta_link = None;
+            g.last_error = None;
+            save_sync_state(&g.data_dir, &g.store);
+            push_activity(&mut g, "OneDrive", "全体再同期（デルタキャッシュ再構築）を開始します");
+            append_sync_log(&g.data_dir, "Force resync requested; cleared delta_link");
+        }
+        self.trigger_sync();
+    }
+
+    pub fn reset_for_new_sync_dir(&self) {
+        {
+            let mut g = self.state.lock().unwrap();
+            g.store = SyncStateStore::default();
+            g.last_error = None;
+            save_sync_state(&g.data_dir, &g.store);
+            push_activity(&mut g, "OneDrive", "同期フォルダー変更により全項目を再同期します");
+            append_sync_log(&g.data_dir, "Sync dir changed; reset sync_state.json");
+        }
+        self.trigger_sync();
+    }
+
     pub fn record_activity(&self, rel_path: &str, summary: &str) {
         let mut guard = match self.state.lock() {
             Ok(g) => g,
@@ -108,7 +143,10 @@ impl SharedEngine {
         push_activity(&mut guard, rel_path, summary);
     }
 
-    pub fn start_workers(self: &Arc<Self>, on_ui_notify: impl Fn(usize, u32) + Send + Sync + 'static) {
+    pub fn start_workers(
+        self: &Arc<Self>,
+        on_ui_notify: impl Fn(usize, u32) + Send + Sync + 'static,
+    ) {
         let engine_sync = Arc::clone(self);
         let notifier = Arc::new(on_ui_notify);
         let notifier_sync = Arc::clone(&notifier);
@@ -226,12 +264,21 @@ fn run_sync_loop(engine: Arc<SharedEngine>, notifier: Arc<dyn Fn(usize, u32) + S
 }
 
 fn run_fs_watcher(engine: Arc<SharedEngine>) {
-    let sync_dir = {
-        let g = engine.state.lock().unwrap();
-        PathBuf::from(&g.config.sync_dir)
-    };
+    while !engine.shutdown.load(Ordering::Relaxed) {
+        let sync_dir = {
+            let g = engine.state.lock().unwrap();
+            PathBuf::from(&g.config.sync_dir)
+        };
 
-    let _ = fs::create_dir_all(&sync_dir);
+        let _ = fs::create_dir_all(&sync_dir);
+        if !watch_dir_once(&engine, &sync_dir) {
+            // Gracefully fall back to periodic tree scanner on ReactOS/LiberNT filesystems
+            break;
+        }
+    }
+}
+
+fn watch_dir_once(engine: &SharedEngine, sync_dir: &Path) -> bool {
     let wide: Vec<u16> = sync_dir
         .as_os_str()
         .encode_wide()
@@ -251,7 +298,7 @@ fn run_fs_watcher(engine: Arc<SharedEngine>) {
     };
 
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return;
+        return false;
     }
 
     let mut buffer = [0u8; 8192];
@@ -260,7 +307,14 @@ fn run_fs_watcher(engine: Arc<SharedEngine>) {
         | FILE_NOTIFY_CHANGE_SIZE
         | FILE_NOTIFY_CHANGE_LAST_WRITE;
 
+    let mut supported = true;
+
     while !engine.shutdown.load(Ordering::Relaxed) {
+        let current_dir = PathBuf::from(&engine.state.lock().unwrap().config.sync_dir);
+        if current_dir != sync_dir {
+            break;
+        }
+
         let mut bytes_returned = 0u32;
         let ok = unsafe {
             ReadDirectoryChangesW(
@@ -276,7 +330,7 @@ fn run_fs_watcher(engine: Arc<SharedEngine>) {
         };
 
         if ok == 0 {
-            // Gracefully fall back to periodic tree scanner on ReactOS/LiberNT filesystems
+            supported = false;
             break;
         }
 
@@ -289,6 +343,8 @@ fn run_fs_watcher(engine: Arc<SharedEngine>) {
     unsafe {
         CloseHandle(handle);
     }
+
+    supported
 }
 
 pub fn scan_local_and_filter(
@@ -304,7 +360,14 @@ pub fn scan_local_and_filter(
         return (allowed, needs_confirm);
     }
 
-    walk_local_dir(sync_root, sync_root, cfg, once_allowed, &mut allowed, &mut needs_confirm);
+    walk_local_dir(
+        sync_root,
+        sync_root,
+        cfg,
+        once_allowed,
+        &mut allowed,
+        &mut needs_confirm,
+    );
     (allowed, needs_confirm)
 }
 
@@ -384,7 +447,8 @@ fn run_one_sync_cycle(engine: &SharedEngine) -> bool {
     let (data_dir, cfg, once_allowed) = {
         let mut g = engine.state.lock().unwrap();
         g.status = EngineStatus::Syncing;
-        g.status_text = "同期チェック中...".to_string();
+        g.status_text = "変更を確認しています...".to_string();
+        g.last_error = None;
         (
             g.data_dir.clone(),
             g.config.clone(),
@@ -393,38 +457,24 @@ fn run_one_sync_cycle(engine: &SharedEngine) -> bool {
     };
 
     let sync_root = PathBuf::from(&cfg.sync_dir);
+    let _ = fs::create_dir_all(&sync_root);
     let (upload_candidates, found_confirm) = scan_local_and_filter(&sync_root, &cfg, &once_allowed);
 
-    let mut has_new_confirm = false;
-    {
-        let mut g = engine.state.lock().unwrap();
-        let prev_set: HashSet<String> = g
-            .pending_approvals
-            .iter()
-            .map(|p| p.rel_path.clone())
-            .collect();
+    let has_new_confirm = update_pending_queue(engine, found_confirm);
+    let (eff_cid, _) = resolve_client_id(&cfg);
+    let token_res = ensure_fresh_token(&data_dir, &eff_cid, &cfg.tenant);
 
-        for item in &found_confirm {
-            if !prev_set.contains(&item.rel_path) {
-                has_new_confirm = true;
-                push_activity(
-                    &mut g,
-                    &item.rel_path,
-                    &format!("確認待ち: {}", item.report.kind.label_ja()),
-                );
-            }
-        }
-
-        g.pending_approvals = found_confirm;
-    }
-
-    let token_res = ensure_fresh_token(&data_dir, &cfg.client_id, &cfg.tenant);
     let tokens = match token_res {
         Ok(t) => t,
-        Err(_) => {
+        Err(err) => {
             let mut g = engine.state.lock().unwrap();
             g.is_signed_in = false;
-            update_idle_status(&mut g, "未サインイン（ローカル問題ファイル保護が稼働中）");
+            if load_tokens(&data_dir).is_some() {
+                let msg = format!("トークン更新失敗: {}", err);
+                g.last_error = Some(msg.clone());
+                append_sync_log(&data_dir, &msg);
+            }
+            update_idle_status(&mut g, "サインインしていません（ローカル保護モード稼働中）");
             return has_new_confirm;
         }
     };
@@ -434,36 +484,124 @@ fn run_one_sync_cycle(engine: &SharedEngine) -> bool {
         g.is_signed_in = true;
     }
 
-    if let Ok(quota) = graph::get_drive_info(&tokens.access_token) {
-        let mut g = engine.state.lock().unwrap();
-        g.quota = quota;
-    }
-
-    let delta_link = engine.state.lock().unwrap().store.delta_link.clone();
-    if let Ok((remote_items, new_delta)) =
-        graph::fetch_delta(&tokens.access_token, delta_link.as_deref())
-    {
-        apply_remote_delta(engine, &tokens.access_token, &sync_root, &cfg, remote_items);
-
-        let mut g = engine.state.lock().unwrap();
-        if !new_delta.is_empty() {
-            g.store.delta_link = Some(new_delta);
+    match graph::get_drive_info(&tokens.access_token) {
+        Ok(quota) => {
+            let mut g = engine.state.lock().unwrap();
+            g.quota = quota;
         }
-        save_sync_state(&data_dir, &g.store);
+        Err(e) => {
+            record_sync_error(engine, &data_dir, "OneDrive", &format!("容量取得失敗: {}", e));
+        }
     }
 
+    sync_remote_delta(engine, &tokens.access_token, &data_dir, &sync_root, &cfg);
+    reconcile_disk_state(engine, &tokens.access_token, &data_dir, &sync_root, &cfg);
     upload_approved_locals(engine, &tokens.access_token, &data_dir, upload_candidates);
 
     let mut g = engine.state.lock().unwrap();
-    update_idle_status(&mut g, "最新の状態です");
+    update_idle_status(&mut g, "OneDrive は最新の状態です");
     save_sync_state(&data_dir, &g.store);
 
     has_new_confirm
 }
 
+fn update_pending_queue(engine: &SharedEngine, found_confirm: Vec<PendingApprovalItem>) -> bool {
+    let mut has_new = false;
+    let mut g = engine.state.lock().unwrap();
+
+    let prev_set: HashSet<String> = g
+        .pending_approvals
+        .iter()
+        .map(|p| p.rel_path.clone())
+        .collect();
+
+    for item in &found_confirm {
+        if !prev_set.contains(&item.rel_path) {
+            has_new = true;
+            push_activity(
+                &mut g,
+                &item.rel_path,
+                &format!("確認待ち: {}", item.report.kind.label_ja()),
+            );
+        }
+    }
+
+    g.pending_approvals = found_confirm;
+    has_new
+}
+
+fn sync_remote_delta(
+    engine: &SharedEngine,
+    access_token: &str,
+    data_dir: &Path,
+    sync_root: &Path,
+    cfg: &AppConfig,
+) {
+    let (delta_link, mut known_nodes, mut root_id) = {
+        let g = engine.state.lock().unwrap();
+        (
+            g.store.delta_link.clone(),
+            g.store.nodes.clone(),
+            g.store.root_id.clone(),
+        )
+    };
+
+    let fetch_res = graph::fetch_delta(
+        access_token,
+        delta_link.as_deref(),
+        &mut known_nodes,
+        &mut root_id,
+    );
+
+    let (remote_items, new_delta) = match fetch_res {
+        Ok(res) => res,
+        Err(GraphError::ResyncRequired) => {
+            append_sync_log(data_dir, "Delta token expired (410); resetting for fresh sync");
+            known_nodes.clear();
+            root_id.clear();
+            match graph::fetch_delta(access_token, None, &mut known_nodes, &mut root_id) {
+                Ok(res) => res,
+                Err(e) => {
+                    record_sync_error(engine, data_dir, "OneDrive", &format!("再同期取得失敗: {}", e));
+                    return;
+                }
+            }
+        }
+        Err(e) => {
+            record_sync_error(engine, data_dir, "OneDrive", &format!("クラウド一覧取得失敗: {}", e));
+            return;
+        }
+    };
+
+    append_sync_log(
+        data_dir,
+        &format!(
+            "Delta fetched: {} items (nodes cached: {}, root_id: {})",
+            remote_items.len(),
+            known_nodes.len(),
+            root_id
+        ),
+    );
+
+    {
+        let mut g = engine.state.lock().unwrap();
+        g.store.nodes = known_nodes;
+        g.store.root_id = root_id;
+    }
+
+    apply_remote_delta(engine, access_token, data_dir, sync_root, cfg, remote_items);
+
+    let mut g = engine.state.lock().unwrap();
+    if !new_delta.is_empty() {
+        g.store.delta_link = Some(new_delta);
+    }
+    save_sync_state(data_dir, &g.store);
+}
+
 fn apply_remote_delta(
     engine: &SharedEngine,
     access_token: &str,
+    data_dir: &Path,
     sync_root: &Path,
     cfg: &AppConfig,
     items: Vec<RemoteDeltaItem>,
@@ -482,7 +620,10 @@ fn apply_remote_delta(
 
         let local_path = match safe_join_sync_path(sync_root, &segments) {
             Ok(p) => p,
-            Err(_) => continue,
+            Err(e) => {
+                append_sync_log(data_dir, &format!("Skipped unsafe path '{}': {}", item.rel_path, e));
+                continue;
+            }
         };
 
         if item.is_deleted {
@@ -491,7 +632,9 @@ fn apply_remote_delta(
         }
 
         if item.is_folder {
-            let _ = fs::create_dir_all(&local_path);
+            if let Err(e) = fs::create_dir_all(&local_path) {
+                append_sync_log(data_dir, &format!("Folder create failed '{}': {}", item.rel_path, e));
+            }
             let mut g = engine.state.lock().unwrap();
             g.store.items.insert(
                 item.rel_path.clone(),
@@ -509,14 +652,35 @@ fn apply_remote_delta(
             continue;
         }
 
-        apply_remote_file(engine, access_token, cfg, &item, &local_path);
+        apply_remote_file(engine, access_token, data_dir, cfg, &item, &local_path);
     }
 }
 
 fn handle_remote_delete(engine: &SharedEngine, item: &RemoteDeltaItem, local_path: &Path) {
+    let prev = {
+        let g = engine.state.lock().unwrap();
+        g.store
+            .items
+            .values()
+            .find(|v| v.item_id == item.id)
+            .cloned()
+    };
+
     let stub_path = to_stub_path(local_path);
     if stub_path.exists() {
         let _ = fs::remove_file(&stub_path);
+    }
+
+    if local_path.exists() {
+        let unchanged = prev
+            .as_ref()
+            .filter(|p| !p.quick_xor_hash.is_empty())
+            .and_then(|p| hash_file_quick_xor(local_path).ok().map(|h| h == p.quick_xor_hash))
+            .unwrap_or(false);
+
+        if unchanged {
+            let _ = fs::remove_file(local_path);
+        }
     }
 
     let mut g = engine.state.lock().unwrap();
@@ -527,6 +691,7 @@ fn handle_remote_delete(engine: &SharedEngine, item: &RemoteDeltaItem, local_pat
 fn apply_remote_file(
     engine: &SharedEngine,
     access_token: &str,
+    data_dir: &Path,
     cfg: &AppConfig,
     item: &RemoteDeltaItem,
     local_path: &Path,
@@ -540,8 +705,11 @@ fn apply_remote_file(
         .get(&item.rel_path)
         .cloned();
 
+    let stub_path = to_stub_path(local_path);
+    let already_present_on_disk = local_path.exists() || stub_path.exists();
+
     if let Some(prev) = &existing {
-        if !prev.e_tag.is_empty() && prev.e_tag == item.e_tag {
+        if !prev.e_tag.is_empty() && prev.e_tag == item.e_tag && already_present_on_disk {
             return;
         }
     }
@@ -558,33 +726,7 @@ fn apply_remote_file(
     };
 
     if should_download {
-        preserve_conflict_if_edited(local_path, existing.as_ref());
-
-        if graph::download_item(access_token, &item.id, local_path, |_, _| {}).is_ok() {
-            let stub_path = to_stub_path(local_path);
-            if stub_path.exists() {
-                let _ = fs::remove_file(stub_path);
-            }
-
-            let pin = existing
-                .map(|e| e.pin_state)
-                .unwrap_or(PinState::Hydrated);
-            let mut g = engine.state.lock().unwrap();
-            g.store.items.insert(
-                item.rel_path.clone(),
-                SyncItemState {
-                    item_id: item.id.clone(),
-                    rel_path: item.rel_path.clone(),
-                    is_folder: false,
-                    size: item.size,
-                    e_tag: item.e_tag.clone(),
-                    quick_xor_hash: item.quick_xor_hash.clone(),
-                    last_modified: item.last_modified.clone(),
-                    pin_state: pin,
-                },
-            );
-            push_activity(&mut g, &item.rel_path, "クラウドからダウンロード完了");
-        }
+        download_and_record(engine, access_token, data_dir, item, existing.as_ref(), local_path);
         return;
     }
 
@@ -599,23 +741,163 @@ fn apply_remote_file(
         last_modified: item.last_modified.clone(),
     };
 
-    let stub_path = to_stub_path(local_path);
-    if write_stub(&stub_path, &stub).is_ok() {
-        let mut g = engine.state.lock().unwrap();
-        g.store.items.insert(
-            item.rel_path.clone(),
-            SyncItemState {
-                item_id: item.id.clone(),
+    match write_stub(&stub_path, &stub) {
+        Ok(_) => {
+            let mut g = engine.state.lock().unwrap();
+            g.store.items.insert(
+                item.rel_path.clone(),
+                SyncItemState {
+                    item_id: item.id.clone(),
+                    rel_path: item.rel_path.clone(),
+                    is_folder: false,
+                    size: item.size,
+                    e_tag: item.e_tag.clone(),
+                    quick_xor_hash: item.quick_xor_hash.clone(),
+                    last_modified: item.last_modified.clone(),
+                    pin_state: PinState::OnlineOnly,
+                },
+            );
+            push_activity(&mut g, &item.rel_path, "オンデマンド (.odstub) を作成");
+        }
+        Err(e) => {
+            record_sync_error(
+                engine,
+                data_dir,
+                &item.rel_path,
+                &format!("スタブ作成失敗: {}", e),
+            );
+        }
+    }
+}
+
+fn download_and_record(
+    engine: &SharedEngine,
+    access_token: &str,
+    data_dir: &Path,
+    item: &RemoteDeltaItem,
+    existing: Option<&SyncItemState>,
+    local_path: &Path,
+) {
+    preserve_conflict_if_edited(local_path, existing);
+
+    match graph::download_item(access_token, &item.id, local_path, |_, _| {}) {
+        Ok(_) => {
+            let stub_path = to_stub_path(local_path);
+            if stub_path.exists() {
+                let _ = fs::remove_file(stub_path);
+            }
+
+            let effective_hash = if !item.quick_xor_hash.is_empty() {
+                item.quick_xor_hash.clone()
+            } else {
+                hash_file_quick_xor(local_path).unwrap_or_default()
+            };
+
+            let pin = existing
+                .map(|e| e.pin_state)
+                .filter(|p| *p != PinState::OnlineOnly)
+                .unwrap_or(PinState::Hydrated);
+
+            let mut g = engine.state.lock().unwrap();
+            g.store.items.insert(
+                item.rel_path.clone(),
+                SyncItemState {
+                    item_id: item.id.clone(),
+                    rel_path: item.rel_path.clone(),
+                    is_folder: false,
+                    size: item.size,
+                    e_tag: item.e_tag.clone(),
+                    quick_xor_hash: effective_hash,
+                    last_modified: item.last_modified.clone(),
+                    pin_state: pin,
+                },
+            );
+            push_activity(&mut g, &item.rel_path, "OneDrive からダウンロード完了");
+        }
+        Err(e) => {
+            record_sync_error(
+                engine,
+                data_dir,
+                &item.rel_path,
+                &format!("ダウンロード失敗: {}", e),
+            );
+        }
+    }
+}
+
+fn reconcile_disk_state(
+    engine: &SharedEngine,
+    access_token: &str,
+    data_dir: &Path,
+    sync_root: &Path,
+    cfg: &AppConfig,
+) {
+    let tracked: Vec<SyncItemState> = {
+        let g = engine.state.lock().unwrap();
+        g.store.items.values().cloned().collect()
+    };
+
+    for item in tracked {
+        let segments: Vec<String> = item
+            .rel_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+
+        if segments.is_empty() {
+            continue;
+        }
+
+        let local_path = match safe_join_sync_path(sync_root, &segments) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+
+        if item.is_folder {
+            if !local_path.exists() {
+                let _ = fs::create_dir_all(&local_path);
+            }
+            continue;
+        }
+
+        let stub_path = to_stub_path(&local_path);
+        let needs_real_file =
+            cfg.sync_mode == SyncMode::FullSync || item.pin_state == PinState::AlwaysKeep;
+
+        if needs_real_file && !local_path.exists() {
+            let pseudo = RemoteDeltaItem {
+                id: item.item_id.clone(),
+                name: segments.last().cloned().unwrap_or_default(),
                 rel_path: item.rel_path.clone(),
                 is_folder: false,
+                is_deleted: false,
                 size: item.size,
                 e_tag: item.e_tag.clone(),
                 quick_xor_hash: item.quick_xor_hash.clone(),
                 last_modified: item.last_modified.clone(),
-                pin_state: PinState::OnlineOnly,
-            },
-        );
-        push_activity(&mut g, &item.rel_path, "オンデマンドプレースホルダーを作成");
+            };
+            download_and_record(engine, access_token, data_dir, &pseudo, Some(&item), &local_path);
+            continue;
+        }
+
+        if cfg.sync_mode == SyncMode::OnDemand
+            && item.pin_state == PinState::OnlineOnly
+            && !local_path.exists()
+            && !stub_path.exists()
+        {
+            let stub = StubFile {
+                version: 1,
+                item_id: item.item_id.clone(),
+                remote_path: item.rel_path.clone(),
+                original_name: segments.last().cloned().unwrap_or_default(),
+                size: item.size,
+                e_tag: item.e_tag.clone(),
+                quick_xor_hash: item.quick_xor_hash.clone(),
+                last_modified: item.last_modified.clone(),
+            };
+            let _ = write_stub(&stub_path, &stub);
+        }
     }
 }
 
@@ -625,6 +907,8 @@ fn upload_approved_locals(
     data_dir: &Path,
     candidates: Vec<(String, PathBuf, u64)>,
 ) {
+    let mut folder_cache = HashSet::new();
+
     for (rel, path, _size) in candidates {
         let local_hash = match hash_file_quick_xor(&path) {
             Ok(h) => h,
@@ -644,7 +928,7 @@ fn upload_approved_locals(
             continue;
         }
 
-        match graph::upload_item(access_token, &rel, &path, |_, _| {}) {
+        match graph::upload_item(access_token, &rel, &path, &mut folder_cache, |_, _| {}) {
             Ok(meta) => {
                 let mut g = engine.state.lock().unwrap();
                 g.once_allowed_paths.remove(&rel);
@@ -665,12 +949,11 @@ fn upload_approved_locals(
                         pin_state: PinState::Hydrated,
                     },
                 );
-                push_activity(&mut g, &rel, "OneDriveへアップロード完了");
+                push_activity(&mut g, &rel, "OneDrive へアップロード完了");
                 save_sync_state(data_dir, &g.store);
             }
             Err(e) => {
-                let mut g = engine.state.lock().unwrap();
-                push_activity(&mut g, &rel, &format!("アップロード失敗: {}", e));
+                record_sync_error(engine, data_dir, &rel, &format!("アップロード失敗: {}", e));
             }
         }
     }
@@ -684,16 +967,22 @@ pub fn hydrate_stub_file(
     on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
     let stub = read_stub(stub_path).map_err(|e| e.to_string())?;
-    let real_path =
-        strip_stub_suffix(stub_path).ok_or_else(|| "有効な .odstub ファイルではありません".to_string())?;
+    let real_path = strip_stub_suffix(stub_path)
+        .ok_or_else(|| "有効な .odstub ファイルではありません".to_string())?;
 
-    let tokens = ensure_fresh_token(data_dir, &cfg.client_id, &cfg.tenant)
-        .map_err(|e| e.to_string())?;
+    let (eff_cid, _) = resolve_client_id(cfg);
+    let tokens = ensure_fresh_token(data_dir, &eff_cid, &cfg.tenant).map_err(|e| e.to_string())?;
 
     graph::download_item(&tokens.access_token, &stub.item_id, &real_path, on_progress)
         .map_err(|e| e.to_string())?;
 
     let _ = fs::remove_file(stub_path);
+
+    let effective_hash = if !stub.quick_xor_hash.is_empty() {
+        stub.quick_xor_hash
+    } else {
+        hash_file_quick_xor(&real_path).unwrap_or_default()
+    };
 
     let mut store = load_sync_state(data_dir);
     store.items.insert(
@@ -704,7 +993,7 @@ pub fn hydrate_stub_file(
             is_folder: false,
             size: stub.size,
             e_tag: stub.e_tag,
-            quick_xor_hash: stub.quick_xor_hash,
+            quick_xor_hash: effective_hash,
             last_modified: stub.last_modified,
             pin_state: pin_after,
         },
@@ -714,7 +1003,11 @@ pub fn hydrate_stub_file(
     Ok(real_path)
 }
 
-pub fn dehydrate_by_path(data_dir: &Path, cfg: &AppConfig, local_path: &Path) -> Result<PathBuf, String> {
+pub fn dehydrate_by_path(
+    data_dir: &Path,
+    cfg: &AppConfig,
+    local_path: &Path,
+) -> Result<PathBuf, String> {
     let sync_root = PathBuf::from(&cfg.sync_dir);
     let rel = local_path
         .strip_prefix(&sync_root)
@@ -789,6 +1082,13 @@ fn rename_problem_file(sync_dir: &str, item: &PendingApprovalItem) -> Result<Str
     Ok(new_rel)
 }
 
+fn record_sync_error(engine: &SharedEngine, data_dir: &Path, target: &str, msg: &str) {
+    append_sync_log(data_dir, &format!("ERROR [{}]: {}", target, msg));
+    let mut g = engine.state.lock().unwrap();
+    g.last_error = Some(msg.to_string());
+    push_activity(&mut g, target, msg);
+}
+
 fn update_idle_status(g: &mut RuntimeState, default_msg: &str) {
     if !g.pending_approvals.is_empty() {
         g.status = EngineStatus::NeedsAttention;
@@ -796,6 +1096,12 @@ fn update_idle_status(g: &mut RuntimeState, default_msg: &str) {
             "確認待ちの問題ファイルが {} 件あります",
             g.pending_approvals.len()
         );
+        return;
+    }
+
+    if let Some(err) = &g.last_error {
+        g.status = EngineStatus::NeedsAttention;
+        g.status_text = format!("同期エラー: {}", err);
         return;
     }
 
@@ -883,5 +1189,43 @@ mod tests {
         let name = c.file_name().unwrap().to_string_lossy();
         assert!(name.starts_with("notes (競合コピー - "));
         assert!(name.ends_with(").docx"));
+    }
+
+    #[test]
+    fn reconcile_recreates_missing_odstub_in_ondemand_mode() {
+        let tmp_data = std::env::temp_dir().join("kanoayu_od_test_reconcile_data");
+        let tmp_sync = std::env::temp_dir().join("kanoayu_od_test_reconcile_sync");
+        let _ = fs::remove_dir_all(&tmp_data);
+        let _ = fs::remove_dir_all(&tmp_sync);
+        fs::create_dir_all(&tmp_data).unwrap();
+        fs::create_dir_all(&tmp_sync).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.sync_dir = tmp_sync.to_string_lossy().into_owned();
+        cfg.sync_mode = SyncMode::OnDemand;
+
+        let engine = SharedEngine::new(tmp_data.clone(), cfg.clone());
+        {
+            let mut g = engine.state.lock().unwrap();
+            g.store.items.insert(
+                "Docs/hello.txt".to_string(),
+                SyncItemState {
+                    item_id: "ID99".to_string(),
+                    rel_path: "Docs/hello.txt".to_string(),
+                    is_folder: false,
+                    size: 12,
+                    e_tag: "E1".to_string(),
+                    quick_xor_hash: String::new(),
+                    last_modified: "2026-12-28T00:00:00Z".to_string(),
+                    pin_state: PinState::OnlineOnly,
+                },
+            );
+        }
+
+        reconcile_disk_state(&engine, "dummy", &tmp_data, &tmp_sync, &cfg);
+        assert!(tmp_sync.join("Docs").join("hello.txt.odstub").exists());
+
+        let _ = fs::remove_dir_all(&tmp_data);
+        let _ = fs::remove_dir_all(&tmp_sync);
     }
 }

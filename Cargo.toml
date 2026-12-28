@@ -1,6 +1,6 @@
 [package]
 name = "KanoAyuOneDrive"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight Rust OneDrive client with Files On-Demand and problematic-file guard for LiberNT and ReactOS"

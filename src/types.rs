@@ -28,12 +28,17 @@ pub enum ToggleState {
     Disabled,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthMethod {
-    DeviceCode,
-    BrowserLoopback,
-    ManualPaste,
+pub enum ClientIdSource {
+    CustomConfig,
+    BundledFile,
+    BuiltinOssPreset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthPkceMode {
+    WithPkce,
+    StandardNative,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,13 +54,6 @@ pub enum ApprovalAction {
     ExcludeForever,
     AutoRenameAndAllow,
     DecideLater,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OverwriteMode {
-    SafeConflict,
-    ForceReplace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +140,16 @@ impl PinState {
             PinState::OnlineOnly => "オンラインのみ (.odstub)",
             PinState::Hydrated => "このデバイスで利用可能",
             PinState::AlwaysKeep => "このデバイス上に常に保持",
+        }
+    }
+}
+
+impl ClientIdSource {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            ClientIdSource::CustomConfig => "カスタム Entra ID (設定値)",
+            ClientIdSource::BundledFile => "配布同梱 Client ID (client_id.txt)",
+            ClientIdSource::BuiltinOssPreset => "既定パブリック認証 (Entra ID 不要)",
         }
     }
 }
